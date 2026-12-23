@@ -1,0 +1,247 @@
+{
+  "name": "AI Lead Enrichment & CRM Pipeline",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## 1. Trigger & Validation\nReceives incoming leads via Webhook, normalizes email/domain, filters free-mail providers, and generates a deterministic SHA-like deduplication key.",
+        "height": 340,
+        "width": 540,
+        "color": 4
+      },
+      "id": "sticky-1",
+      "name": "Sticky Note 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [160, 120]
+    },
+    {
+      "parameters": {
+        "content": "## 2. Enrichment & AI Scoring\nFetches company website metadata (timeout + retry), strips HTML noise, and scores the lead via OpenAI structured JSON output.",
+        "height": 340,
+        "width": 700,
+        "color": 5
+      },
+      "id": "sticky-2",
+      "name": "Sticky Note 2",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [740, 120]
+    },
+    {
+      "parameters": {
+        "content": "## 3. CRM Sync & Alerts\nRoutes high-fit leads (score >= 70) to Postgres upsert + Slack priority alert. Low-fit leads are logged for nurture without noisy alerts.",
+        "height": 420,
+        "width": 660,
+        "color": 6
+      },
+      "id": "sticky-3",
+      "name": "Sticky Note 3",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [1480, 80]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lead-intake",
+        "responseMode": "onReceived",
+        "responseData": "allEntries",
+        "options": {}
+      },
+      "id": "node-webhook",
+      "name": "Webhook: Lead Intake",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 260],
+      "webhookId": "lead-intake-v1"
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst freeDomains = new Set([\n  'gmail.com', 'yahoo.com', 'hotmail.com', 'outlook.com',\n  'icloud.com', 'aol.com', 'proton.me', 'protonmail.com'\n]);\n\nconst hashString = (str) => {\n  let h = 2166136261;\n  for (let i = 0; i < str.length; i++) {\n    h ^= str.charCodeAt(i);\n    h = Math.imul(h, 16777619);\n  }\n  return (h >>> 0).toString(16).padStart(8, '0');\n};\n\nreturn items.map((item) => {\n  const body = item.json.body ?? item.json;\n  const rawEmail = String(body.email || '').trim().toLowerCase();\n  const emailParts = rawEmail.split('@');\n  const validEmail = emailParts.length === 2 && emailParts[1].includes('.');\n  const domain = validEmail ? emailParts[1] : '';\n  const isBusinessEmail = validEmail && !freeDomains.has(domain);\n  const companyUrl = body.company_url\n    ? String(body.company_url).trim()\n    : (isBusinessEmail ? `https://${domain}` : '');\n\n  return {\n    json: {\n      dedup_key: hashString(`${rawEmail}|${domain}`),\n      full_name: String(body.name || 'Unknown').trim(),\n      email: rawEmail,\n      company_name: String(body.company || domain || 'Unknown').trim(),\n      company_domain: domain,\n      company_url: companyUrl,\n      role: String(body.role || '').trim(),\n      message: String(body.message || '').trim(),\n      source: String(body.source || 'website_form').trim(),\n      is_valid_email: validEmail,\n      is_business_email: isBusinessEmail,\n      received_at: new Date().toISOString()\n    }\n  };\n});"
+      },
+      "id": "node-normalize",
+      "name": "Normalize & Dedup Lead",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 260]
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.company_url }}",
+        "options": {
+          "timeout": 8000,
+          "redirect": {
+            "redirect": {
+              "followRedirects": true,
+              "maxRedirects": 3
+            }
+          }
+        }
+      },
+      "id": "node-fetch-site",
+      "name": "Fetch Company Website",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [800, 260],
+      "continueOnFail": true,
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1000
+    },
+    {
+      "parameters": {
+        "jsCode": "const lead = $('Normalize & Dedup Lead').item.json;\nconst rawHtml = String($json.data || $json.body || '');\n\nconst titleMatch = rawHtml.match(/<title[^>]*>([\\s\\S]*?)<\\/title>/i);\nconst metaDescMatch = rawHtml.match(/<meta[^>]*name=[\"']description[\"'][^>]*content=[\"']([^\"']*)[\"']/i);\nconst stripped = rawHtml\n  .replace(/<script[\\s\\S]*?<\\/script>/gi, ' ')\n  .replace(/<style[\\s\\S]*?<\\/style>/gi, ' ')\n  .replace(/<[^>]+>/g, ' ')\n  .replace(/\\s+/g, ' ')\n  .trim()\n  .slice(0, 2500);\n\nreturn {\n  json: {\n    ...lead,\n    site_title: titleMatch ? titleMatch[1].trim() : '',\n    site_meta_description: metaDescMatch ? metaDescMatch[1].trim() : '',\n    site_excerpt: stripped,\n    enrichment_status: rawHtml.length > 0 ? 'enriched' : 'fallback_no_html'\n  }\n};"
+      },
+      "id": "node-extract-meta",
+      "name": "Extract Website Context",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1010, 260]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/chat/completions",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "openAiApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  model: 'gpt-4o-mini',\n  temperature: 0.2,\n  response_format: { type: 'json_object' },\n  messages: [\n    {\n      role: 'system',\n      content: 'You are a B2B SaaS sales operations analyst. Return strict JSON with keys: lead_score (0-100 integer), icp_fit (\"high\"|\"medium\"|\"low\"), company_summary (max 25 words), pain_points (array of max 3 strings), personalized_icebreaker (1 concise sentence referencing their business).'\n    },\n    {\n      role: 'user',\n      content: `Lead: ${$json.full_name} (${$json.role}) at ${$json.company_name} (${$json.company_domain}). Business email: ${$json.is_business_email}. Message: ${$json.message}. Site title: ${$json.site_title}. Meta: ${$json.site_meta_description}. Excerpt: ${$json.site_excerpt}`\n    }\n  ]\n}) }}",
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "id": "node-openai-score",
+      "name": "OpenAI: Score & Enrich",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1220, 260],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1500
+    },
+    {
+      "parameters": {
+        "jsCode": "const lead = $('Extract Website Context').item.json;\nconst content = $json.choices?.[0]?.message?.content || '{}';\nlet parsed;\ntry {\n  parsed = JSON.parse(content);\n} catch {\n  parsed = {\n    lead_score: 40,\n    icp_fit: 'low',\n    company_summary: 'Manual review required (JSON parse fallback)',\n    pain_points: [],\n    personalized_icebreaker: `Thanks for reaching out from ${lead.company_name}.`\n  };\n}\n\nreturn {\n  json: {\n    ...lead,\n    lead_score: Number(parsed.lead_score ?? 40),\n    icp_fit: parsed.icp_fit || 'low',\n    company_summary: parsed.company_summary || '',\n    pain_points: Array.isArray(parsed.pain_points) ? parsed.pain_points : [],\n    personalized_icebreaker: parsed.personalized_icebreaker || ''\n  }\n};"
+      },
+      "id": "node-parse-ai",
+      "name": "Parse AI JSON",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1530, 260]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-score",
+              "leftValue": "={{ $json.lead_score }}",
+              "rightValue": 70,
+              "operator": {
+                "type": "number",
+                "operation": "gte"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-if-hot",
+      "name": "Is High-Fit Lead?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1730, 260]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO enriched_leads (dedup_key, full_name, email, company_name, company_domain, lead_score, icp_fit, company_summary, pain_points, personalized_icebreaker, source, received_at)\nVALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12)\nON CONFLICT (dedup_key) DO UPDATE SET\n  lead_score = EXCLUDED.lead_score,\n  icp_fit = EXCLUDED.icp_fit,\n  company_summary = EXCLUDED.company_summary,\n  pain_points = EXCLUDED.pain_points,\n  personalized_icebreaker = EXCLUDED.personalized_icebreaker,\n  updated_at = NOW();",
+        "options": {
+          "queryReplacement": "={{ [$json.dedup_key, $json.full_name, $json.email, $json.company_name, $json.company_domain, $json.lead_score, $json.icp_fit, $json.company_summary, JSON.stringify($json.pain_points), $json.personalized_icebreaker, $json.source, $json.received_at] }}"
+        }
+      },
+      "id": "node-pg-upsert-hot",
+      "name": "Postgres: Upsert Hot Lead",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1940, 170]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SLACK_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  text: `🔥 High-Fit Lead (${$json.lead_score}/100): ${$json.full_name} — ${$json.company_name}\\nEmail: ${$json.email}\\nSummary: ${$json.company_summary}\\nIcebreaker: ${$json.personalized_icebreaker}`\n}) }}",
+        "options": {}
+      },
+      "id": "node-slack-alert",
+      "name": "Slack: Notify Sales",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1940, 340],
+      "continueOnFail": true
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO enriched_leads (dedup_key, full_name, email, company_name, company_domain, lead_score, icp_fit, company_summary, pain_points, personalized_icebreaker, source, received_at)\nVALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $12)\nON CONFLICT (dedup_key) DO NOTHING;",
+        "options": {
+          "queryReplacement": "={{ [$json.dedup_key, $json.full_name, $json.email, $json.company_name, $json.company_domain, $json.lead_score, $json.icp_fit, $json.company_summary, JSON.stringify($json.pain_points), $json.personalized_icebreaker, $json.source, $json.received_at] }}"
+        }
+      },
+      "id": "node-pg-upsert-nurture",
+      "name": "Postgres: Log Nurture Lead",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1940, 500]
+    }
+  ],
+  "connections": {
+    "Webhook: Lead Intake": {
+      "main": [[{ "node": "Normalize & Dedup Lead", "type": "main", "index": 0 }]]
+    },
+    "Normalize & Dedup Lead": {
+      "main": [[{ "node": "Fetch Company Website", "type": "main", "index": 0 }]]
+    },
+    "Fetch Company Website": {
+      "main": [[{ "node": "Extract Website Context", "type": "main", "index": 0 }]]
+    },
+    "Extract Website Context": {
+      "main": [[{ "node": "OpenAI: Score & Enrich", "type": "main", "index": 0 }]]
+    },
+    "OpenAI: Score & Enrich": {
+      "main": [[{ "node": "Parse AI JSON", "type": "main", "index": 0 }]]
+    },
+    "Parse AI JSON": {
+      "main": [[{ "node": "Is High-Fit Lead?", "type": "main", "index": 0 }]]
+    },
+    "Is High-Fit Lead?": {
+      "main": [
+        [
+          { "node": "Postgres: Upsert Hot Lead", "type": "main", "index": 0 },
+          { "node": "Slack: Notify Sales", "type": "main", "index": 0 }
+        ],
+        [
+          { "node": "Postgres: Log Nurture Lead", "type": "main", "index": 0 }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    { "name": "lead-enrichment" },
+    { "name": "ai-automation" },
+    { "name": "crm" }
+  ]
+}

@@ -1,0 +1,66 @@
+{
+  "name": "Global Slack Error Handler",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Global Error Handler\nAssign this workflow as the **Error Workflow** in your production n8n workflows to catch unhandled failures, format root-cause metadata, and alert Slack immediately.",
+        "height": 240,
+        "width": 520,
+        "color": 3
+      },
+      "id": "err-sticky",
+      "name": "Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [160, 120]
+    },
+    {
+      "parameters": {},
+      "id": "err-trigger",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [220, 260]
+    },
+    {
+      "parameters": {
+        "jsCode": "const exec = $json.execution || {};\nconst wf = $json.workflow || {};\nconst err = exec.error || {};\n\nreturn {\n  json: {\n    workflow_name: wf.name || 'Unknown Workflow',\n    workflow_id: wf.id || 'n/a',\n    execution_id: exec.id || 'n/a',\n    execution_url: exec.url || '',\n    failed_node: exec.lastNodeExecuted || 'Unknown Node',\n    error_message: String(err.message || 'No message provided').slice(0, 500),\n    timestamp: new Date().toISOString()\n  }\n};"
+      },
+      "id": "err-format",
+      "name": "Format Error Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [440, 260]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SLACK_ERROR_WEBHOOK_URL || $env.SLACK_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  text: `🚨 n8n Workflow Failed\\nWorkflow: ${$json.workflow_name} (${$json.workflow_id})\\nNode: ${$json.failed_node}\\nExecution: ${$json.execution_id}\\nError: ${$json.error_message}\\nTime: ${$json.timestamp}`\n}) }}",
+        "options": {}
+      },
+      "id": "err-slack",
+      "name": "Slack: Post Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [680, 260]
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [[{ "node": "Format Error Payload", "type": "main", "index": 0 }]]
+    },
+    "Format Error Payload": {
+      "main": [[{ "node": "Slack: Post Alert", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": [
+    { "name": "error-handling" },
+    { "name": "observability" }
+  ]
+}
